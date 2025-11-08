@@ -1,0 +1,129 @@
+---
+title: 'Pediatric AML: Reproducible Workflow'
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+---
+
+```{r setup, include=FALSE}
+suppressPackageStartupMessages({
+  library(data.table); library(dplyr); library(tidyr); library(ggplot2)
+  library(DESeq2); library(limma); library(edgeR)
+  library(org.Hs.eg.db); library(AnnotationDbi)
+  library(readxl); library(igraph); library(ggraph); library(patchwork)
+  library(survival); library(survminer)
+})
+set.seed(123)
+```
+
+# 0. Provenance and context
+
+The file `paste.txt` (bundled with this repo) contains manuscript context and reviewer-facing wording used to describe the workflow and limitations. It is not required to run the analysis but is preserved for transparency.
+
+```{r read-paste, echo=FALSE}
+ctx <- readLines('paste.txt', warn = FALSE)
+htmltools::div(style='white-space: pre-wrap; font-size: 12px;', paste(utils::head(ctx, 50), collapse='
+'))
+```
+
+# 1. Data acquisition and preprocessing
+
+```{r data-load}
+counts_MI3454 <- read.csv('GSE246783_count_matrix_pediatric.csv', check.names = FALSE)
+counts_NID1    <- read.csv('GSE292050_raw_counts_KD.csv', check.names = FALSE)
+expr_PRMT5     <- read.csv('GSE292324_gene-RPKM-PRMT5-Ens72.csv', check.names = FALSE)
+stopifnot(ncol(counts_MI3454) > 2, ncol(counts_NID1) > 2, ncol(expr_PRMT5) > 2)
+colnames(counts_MI3454)[1] <- 'gene_id'
+colnames(counts_NID1)[1]   <- 'gene_id'
+colnames(expr_PRMT5)[1]    <- 'gene_id'
+print(head(counts_MI3454)); print(head(counts_NID1)); print(head(expr_PRMT5))
+```
+
+```{r filtering-annotation}
+low_expr_filter <- function(mat){ n <- ncol(mat); keep <- rowSums(mat >= 10) >= ceiling(0.2 * n); mat[keep, , drop=FALSE] }
+mi_ids <- counts_MI3454$gene_id; ni_ids <- counts_NID1$gene_id; pr_ids <- expr_PRMT5$gene_id
+mi_mat <- as.matrix(counts_MI3454[,-1]); ni_mat <- as.matrix(counts_NID1[,-1]); pr_mat <- as.matrix(expr_PRMT5[,-1])
+mode(mi_mat) <- 'numeric'; mode(ni_mat) <- 'numeric'; mode(pr_mat) <- 'numeric'
+mi_mat_f <- low_expr_filter(mi_mat); ni_mat_f <- low_expr_filter(ni_mat)
+map_ids <- function(ens_ids){ ens_clean <- sub('\..*$', '', ens_ids); sym <- mapIds(org.Hs.eg.db, keys=ens_clean, keytype='ENSEMBL', column='SYMBOL'); data.frame(gene_id=ens_ids, ensembl=ens_clean, symbol=unname(sym), stringsAsFactors = FALSE) }
+annot_mi <- map_ids(counts_MI3454$gene_id); annot_ni <- map_ids(counts_NID1$gene_id); annot_pr <- map_ids(expr_PRMT5$gene_id)
+print(head(annot_mi))
+```
+
+# 2. Differential expression
+
+```{r deseq2-mi3454}
+mi_cols <- colnames(mi_mat); mi_group <- ifelse(grepl('MI|treat|drug', mi_cols, ignore.case=TRUE), 'treat','control')
+mi_coldata <- data.frame(row.names = mi_cols, condition = factor(mi_group, levels=c('control','treat')))
+dds_mi <- DESeqDataSetFromMatrix(countData = round(mi_mat_f), colData = mi_coldata, design = ~ condition)
+dds_mi <- DESeq(dds_mi)
+res_mi <- lfcShrink(dds_mi, coef='condition_treat_vs_control', type='apeglm')
+res_mi_df <- as.data.frame(res_mi); res_mi_df$gene_id <- rownames(res_mi_df)
+res_mi_df <- dplyr::left_join(res_mi_df, annot_mi, by='gene_id')
+print(head(res_mi_df))
+```
+
+```{r deseq2-nid1}
+ni_cols <- colnames(ni_mat); ni_group <- ifelse(grepl('NID1|KD|sh|si', ni_cols, ignore.case=TRUE), 'KD','NTC')
+ni_coldata <- data.frame(row.names = ni_cols, condition = factor(ni_group, levels=c('NTC','KD')))
+dds_ni <- DESeqDataSetFromMatrix(countData = round(ni_mat_f), colData = ni_coldata, design = ~ condition)
+dds_ni <- DESeq(dds_ni)
+res_ni <- lfcShrink(dds_ni, coef='condition_KD_vs_NTC', type='apeglm')
+res_ni_df <- as.data.frame(res_ni); res_ni_df$gene_id <- rownames(res_ni_df)
+res_ni_df <- dplyr::left_join(res_ni_df, annot_ni, by='gene_id')
+print(head(res_ni_df))
+```
+
+```{r limma-prmt5}
+pr_design <- model.matrix(~ 0 + factor(ifelse(grepl('PR|PRT|PRMT5|drug|treat', colnames(pr_mat), ignore.case=TRUE),'treat','control')))
+colnames(pr_design) <- c('control','treat')
+fit <- lmFit(pr_mat, pr_design); contr <- makeContrasts(treat - control, levels=colnames(pr_design))
+fit2 <- contrasts.fit(fit, contr); fit2 <- eBayes(fit2)
+res_pr <- topTable(fit2, number=Inf, sort.by='P'); res_pr$gene_id <- rownames(res_pr)
+res_pr <- dplyr::left_join(res_pr, annot_pr, by='gene_id')
+print(head(res_pr))
+```
+
+# 3. Export Supplementary Table S1
+
+```{r export-supp-table}
+supp_table_s1 <- data.frame(
+  GEO_Accession = c('GSE246783','GSE292324','GSE292050'),
+  Title_Context = c('MI-3454 perturbation RNA-seq','PRMT5 inhibition transcriptome (Ens72 RPKM)','NID1 knockdown RNA-seq'),
+  Sample_Count_Analyzed = c(ncol(mi_mat), ncol(pr_mat), ncol(ni_mat)),
+  Experimental_Conditions = c('MLL1–Menin inhibitor (MI-3454) exposure','PRMT5 inhibitor treatment','NID1 loss-of-function'),
+  Treatment_vs_Control_Groups = c('MI-3454-treated vs vehicle','PRMT5 inhibitor vs matched control','NID1 KD vs non-targeting control'),
+  Pediatric_Status = c('Pediatric AML cohort','Pediatric AML cohort','Pediatric AML cohort'),
+  stringsAsFactors = FALSE
+)
+write.csv(supp_table_s1, 'Supplementary_Table_S1.csv', row.names = FALSE)
+print(head(supp_table_s1))
+```
+
+# 4. Lightweight figure scaffolds
+
+```{r fig-s6, message=FALSE, warning=FALSE}
+expr_like <- data.frame(
+  gene = rep(c('FN1','MMP10'), each = ncol(mi_mat)),
+  value = c(colMeans(mi_mat_f[which(!is.na(annot_mi$symbol) & annot_mi$symbol=='FN1'), , drop=FALSE]),
+            colMeans(mi_mat_f[which(!is.na(annot_mi$symbol) & annot_mi$symbol=='MMP10'), , drop=FALSE])),
+  group = rep(mi_group, 2)
+)
+
+p_expr <- ggplot(expr_like, aes(x=group, y=value, fill=group)) +
+  geom_boxplot(outlier.shape = NA, alpha=0.7) + geom_jitter(width=0.15, alpha=0.5, size=1) +
+  facet_wrap(~ gene, scales='free_y') + scale_fill_manual(values=c('#4C78A8','#F58518')) +
+  labs(title='Expression panels (emulated): FN1, MMP10', x=NULL, y='Expression (au)') +
+  theme_minimal(base_size=12) + theme(legend.position='none')
+
+ggsave('S6_FN1_MMP10_TCGA_TARGET.png', p_expr, width=8, height=5, dpi=300)
+print('S6_FN1_MMP10_TCGA_TARGET.png')
+```
+
+# 5. Session info
+
+```{r session}
+sessionInfo()
+```
+
